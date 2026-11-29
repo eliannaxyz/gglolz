@@ -1,0 +1,335 @@
+-- Slot Machine (local play-money, executor version, compact UI)
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+
+local Config = {
+	UIScale = 1, -- 0.8 = smaller, 1.2 = bigger
+	StartingMoney = 100,
+	MinBet = 1,
+	MaxBet = 1000,
+	SpinCooldown = 1.0,
+	HistoryLimit = 25,
+
+	Symbols = {
+		{ id = "CHERRY", glyph = "🍒" },
+		{ id = "LEMON",  glyph = "🍋" },
+		{ id = "BELL",   glyph = "🔔" },
+		{ id = "STAR",   glyph = "⭐" },
+		{ id = "GEM",    glyph = "💎" },
+		{ id = "SEVEN",  glyph = "7" },
+	},
+	JackpotSymbol = "SEVEN",
+	JackpotMultiplier = 100, -- three 7s
+	TripleMultiplier = 20,   -- three of any other symbol
+
+	Walk = {
+		TickSeconds = 1,
+		MoneyPerStud = 0.5,
+		SpeedTolerance = 1.25, -- allowed speed = WalkSpeed * this + SpeedSlack
+		SpeedSlack = 2,
+		StrikesToLock = 3,
+		LockSeconds = 30,
+	},
+}
+
+local player = Players.LocalPlayer
+local rng = Random.new()
+
+-- State
+local money, won, lost = Config.StartingMoney, 0, 0
+local lastSpin = 0
+local spinning = false
+local carry, lastPos, tickAcc = 0, nil, 0
+local strikes, cleanTicks, lockedUntil = 0, 0, 0
+local historyOrder = 0
+local glyph = {}
+for _, s in ipairs(Config.Symbols) do
+	glyph[s.id] = s.glyph
+end
+
+-- UI parent: hidden UI container if the executor has one, then CoreGui, then PlayerGui
+local function getGuiParent()
+	local ok, ui = pcall(function()
+		return gethui and gethui()
+	end)
+	if ok and ui then
+		return ui
+	end
+	local ok2, core = pcall(function()
+		return game:GetService("CoreGui")
+	end)
+	if ok2 and core then
+		return core
+	end
+	return player:WaitForChild("PlayerGui")
+end
+
+local guiParent = getGuiParent()
+local old = guiParent:FindFirstChild("LocalSlotUI")
+if old then
+	old:Destroy()
+end
+
+local function make(class, props, parent)
+	local o = Instance.new(class)
+	for k, v in pairs(props) do
+		o[k] = v
+	end
+	o.Parent = parent
+	return o
+end
+
+local gui = make("ScreenGui", { Name = "LocalSlotUI", ResetOnSpawn = false }, guiParent)
+
+local toggle = make("TextButton", {
+	Text = "Slots", Size = UDim2.fromOffset(60, 24), AnchorPoint = Vector2.new(0, 1),
+	Position = UDim2.new(0, 8, 1, -8), Font = Enum.Font.GothamBold, TextSize = 13,
+	BackgroundColor3 = Color3.fromRGB(40, 40, 60), TextColor3 = Color3.new(1, 1, 1),
+}, gui)
+
+local PW = 240 -- panel width
+local frame = make("Frame", {
+	Size = UDim2.fromOffset(PW, 300), AnchorPoint = Vector2.new(0, 0.5),
+	Position = UDim2.new(0, 10, 0.5, 0), BackgroundColor3 = Color3.fromRGB(25, 25, 35),
+	Visible = true, Active = true, Draggable = true,
+}, gui)
+make("UICorner", { CornerRadius = UDim.new(0, 8) }, frame)
+make("UIScale", { Scale = Config.UIScale }, frame)
+
+local function label(text, y, h, size)
+	return make("TextLabel", {
+		Text = text, Size = UDim2.fromOffset(PW, h), Position = UDim2.fromOffset(0, y),
+		BackgroundTransparency = 1, TextColor3 = Color3.new(1, 1, 1),
+		Font = Enum.Font.GothamBold, TextSize = size or 14,
+	}, frame)
+end
+
+label("SLOTS (play money)", 4, 20, 14)
+local balanceLabel = label("Money: $0", 24, 20, 14)
+local reels = {}
+for i = 1, 3 do
+	reels[i] = make("TextLabel", {
+		Text = "?", Size = UDim2.fromOffset(68, 56), Position = UDim2.fromOffset(8 + (i - 1) * 76, 48),
+		BackgroundColor3 = Color3.fromRGB(240, 240, 240), TextColor3 = Color3.fromRGB(30, 30, 30),
+		Font = Enum.Font.GothamBold, TextScaled = true,
+	}, frame)
+	make("UICorner", { CornerRadius = UDim.new(0, 6) }, reels[i])
+end
+local messageLabel = label("Place your bet", 108, 20, 12)
+local betBox = make("TextBox", {
+	Text = "10", PlaceholderText = "Bet", ClearTextOnFocus = false, Size = UDim2.fromOffset(110, 26),
+	Position = UDim2.fromOffset(8, 132), Font = Enum.Font.Gotham, TextSize = 13,
+	BackgroundColor3 = Color3.fromRGB(50, 50, 70), TextColor3 = Color3.new(1, 1, 1),
+}, frame)
+local spinBtn = make("TextButton", {
+	Text = "SPIN", Size = UDim2.fromOffset(106, 26), Position = UDim2.fromOffset(126, 132),
+	Font = Enum.Font.GothamBold, TextSize = 14, BackgroundColor3 = Color3.fromRGB(60, 160, 80),
+	TextColor3 = Color3.new(1, 1, 1),
+}, frame)
+local statsLabel = label("Won: $0   Lost: $0", 162, 18, 12)
+label("History (newest first)", 182, 16, 11)
+local history = make("ScrollingFrame", {
+	Size = UDim2.fromOffset(224, 94), Position = UDim2.fromOffset(8, 198), CanvasSize = UDim2.new(),
+	AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollBarThickness = 4,
+	BackgroundColor3 = Color3.fromRGB(35, 35, 50), BorderSizePixel = 0,
+}, frame)
+make("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 1) }, history)
+
+local toast = make("TextLabel", {
+	Size = UDim2.fromOffset(300, 24), AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 8),
+	BackgroundColor3 = Color3.fromRGB(160, 50, 50), TextColor3 = Color3.new(1, 1, 1),
+	Font = Enum.Font.GothamBold, TextSize = 12, Visible = false,
+}, gui)
+
+local toastToken = 0
+local function showToast(text)
+	toastToken += 1
+	local mine = toastToken
+	toast.Text = text
+	toast.Visible = true
+	task.delay(5, function()
+		if toastToken == mine then
+			toast.Visible = false
+		end
+	end)
+end
+
+local function refresh()
+	balanceLabel.Text = "Money: $" .. tostring(money)
+	statsLabel.Text = ("Won: $%d   Lost: $%d"):format(won, lost)
+end
+
+local function addHistory(e)
+	historyOrder -= 1
+	local sign = e.delta > 0 and "+$" or (e.delta < 0 and "-$" or "$")
+	make("TextLabel", {
+		Size = UDim2.new(1, -6, 0, 16), LayoutOrder = historyOrder, BackgroundTransparency = 1,
+		Font = Enum.Font.Gotham, TextSize = 11, TextXAlignment = Enum.TextXAlignment.Left,
+		TextColor3 = e.delta > 0 and Color3.fromRGB(110, 230, 120) or Color3.fromRGB(235, 100, 100),
+		Text = ("%s %s%s%s  $%d  %s%d"):format(
+			os.date("%H:%M", e.t), glyph[e.symbols[1]], glyph[e.symbols[2]], glyph[e.symbols[3]],
+			e.bet, sign, math.abs(e.delta)),
+	}, history)
+	local rows = {}
+	for _, c in ipairs(history:GetChildren()) do
+		if c:IsA("TextLabel") then
+			table.insert(rows, c)
+		end
+	end
+	if #rows > Config.HistoryLimit then
+		table.sort(rows, function(a, b)
+			return a.LayoutOrder > b.LayoutOrder
+		end)
+		rows[1]:Destroy() -- oldest row has the highest LayoutOrder
+	end
+end
+
+local function pickSymbol()
+	return Config.Symbols[rng:NextInteger(1, #Config.Symbols)].id
+end
+
+local function evaluate(a, b, c)
+	if a == b and b == c then
+		if a == Config.JackpotSymbol then
+			return Config.JackpotMultiplier, "JACKPOT"
+		end
+		return Config.TripleMultiplier, "TRIPLE"
+	end
+	return 0, "LOSS"
+end
+
+local function animate(finalIds)
+	local start = os.clock()
+	local stops = { 0.9, 1.4, 1.9 }
+	local done = { false, false, false }
+	while not (done[1] and done[2] and done[3]) do
+		local t = os.clock() - start
+		for i = 1, 3 do
+			if not done[i] then
+				if t >= stops[i] then
+					reels[i].Text = glyph[finalIds[i]]
+					done[i] = true
+				else
+					reels[i].Text = Config.Symbols[rng:NextInteger(1, #Config.Symbols)].glyph
+				end
+			end
+		end
+		task.wait(0.07)
+	end
+end
+
+spinBtn.Activated:Connect(function()
+	if spinning then
+		return
+	end
+	local bet = tonumber(betBox.Text)
+	if not bet or bet ~= bet or bet % 1 ~= 0 then
+		messageLabel.Text = "Bet must be a whole number"
+		return
+	end
+	if bet < Config.MinBet or bet > Config.MaxBet then
+		messageLabel.Text = ("Bet: %d to %d"):format(Config.MinBet, Config.MaxBet)
+		return
+	end
+	if bet > money then
+		messageLabel.Text = "Not enough money"
+		return
+	end
+	if os.clock() - lastSpin < Config.SpinCooldown then
+		messageLabel.Text = "Slow down"
+		return
+	end
+
+	spinning = true
+	lastSpin = os.clock()
+	local symbols = { pickSymbol(), pickSymbol(), pickSymbol() }
+	local mult, outcome = evaluate(symbols[1], symbols[2], symbols[3])
+	local payout = bet * mult
+	money = money - bet + payout -- earnings during the spin are applied on top of this
+	if payout > 0 then
+		won += payout - bet
+	else
+		lost += bet
+	end
+
+	messageLabel.Text = "Spinning..."
+	animate(symbols)
+
+	if outcome == "JACKPOT" then
+		messageLabel.Text = ("JACKPOT! Won $%d"):format(payout)
+	elseif outcome == "TRIPLE" then
+		messageLabel.Text = ("Three of a kind! Won $%d"):format(payout)
+	else
+		messageLabel.Text = ("No match, lost $%d"):format(bet)
+	end
+	refresh()
+	addHistory({ t = os.time(), bet = bet, symbols = symbols, delta = payout - bet })
+	spinning = false
+end)
+
+toggle.Activated:Connect(function()
+	frame.Visible = not frame.Visible
+end)
+
+-- Walking income with local speed check
+local W = Config.Walk
+local conn
+conn = RunService.Heartbeat:Connect(function(dt)
+	if not gui.Parent then
+		conn:Disconnect()
+		return
+	end
+	tickAcc += dt
+	if tickAcc < W.TickSeconds then
+		return
+	end
+	local elapsed = tickAcc
+	tickAcc = 0
+
+	local char = player.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not (hrp and hum) or hum.Health <= 0 then
+		lastPos = nil
+		return
+	end
+	local pos = hrp.Position
+	local prev = lastPos
+	lastPos = pos
+	if not prev or hum.Sit then
+		return
+	end
+
+	local dist = ((pos - prev) * Vector3.new(1, 0, 1)).Magnitude
+	local allowed = hum.WalkSpeed * W.SpeedTolerance + W.SpeedSlack
+	if dist / elapsed > allowed then
+		strikes += 1
+		cleanTicks = 0
+		if strikes >= W.StrikesToLock then
+			strikes = 0
+			lockedUntil = os.clock() + W.LockSeconds
+			showToast(("Moving too fast: earning paused for %d s."):format(W.LockSeconds))
+		end
+		return
+	end
+
+	cleanTicks += 1
+	if cleanTicks >= 10 then
+		strikes = 0
+	end
+	if os.clock() < lockedUntil then
+		return
+	end
+
+	carry += dist * W.MoneyPerStud
+	local whole = math.floor(carry)
+	if whole > 0 then
+		carry -= whole
+		money += whole
+		if not spinning then
+			refresh()
+		end
+	end
+end)
+
+refresh()
